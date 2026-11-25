@@ -31,20 +31,24 @@ const max_steps = 1 << 24;
 
 pub const Stats = struct { m: u32, s: u64, matvecs: u64 };
 
-pub const Error = error{ OutOfMemory, NormTooLarge, InvalidCsr, LengthMismatch };
+pub const Error = error{ OutOfMemory, NormTooLarge, InvalidCsr, LengthMismatch, NotFinite };
 
 fn infNorm(x: []const f64) f64 {
-    var m: f64 = 0;
-    for (x) |v| m = @max(m, @abs(v));
+    const lanes = 4;
+    const Vec = @Vector(lanes, f64);
+    var vm: Vec = @splat(0.0);
+    var i: usize = 0;
+    while (i + lanes <= x.len) : (i += lanes) {
+        const vx: Vec = x[i..][0..lanes].*;
+        vm = @max(vm, @abs(vx));
+    }
+    var m: f64 = @reduce(.Max, vm);
+    while (i < x.len) : (i += 1) m = @max(m, @abs(x[i]));
     return m;
 }
 
-/// ||A - mu I||_1, the largest absolute column sum.
-fn shiftedNorm1(gpa: std.mem.Allocator, a: Csr, mu: f64) !f64 {
-    const col = try gpa.alloc(f64, a.n);
-    defer gpa.free(col);
-    const diag = try gpa.alloc(f64, a.n);
-    defer gpa.free(diag);
+/// ||A - mu I||_1, the largest absolute column sum, reusing caller-supplied buffers.
+fn shiftedNorm1(a: Csr, mu: f64, col: []f64, diag: []f64) f64 {
     @memset(col, 0);
     @memset(diag, 0);
     for (0..a.n) |r| {
@@ -53,7 +57,11 @@ fn shiftedNorm1(gpa: std.mem.Allocator, a: Csr, mu: f64) !f64 {
         }
     }
     var norm: f64 = 0;
-    for (col, diag) |c, d| norm = @max(norm, c + @abs(d - mu));
+    for (col, diag) |c, d| {
+        const v = c + @abs(d - mu);
+        if (!std.math.isFinite(v)) return v;
+        norm = @max(norm, v);
+    }
     return norm;
 }
 
@@ -62,10 +70,21 @@ pub fn action(gpa: std.mem.Allocator, a: Csr, t: f64, b: []const f64, out: []f64
     try a.validate();
     const n = a.n;
     if (b.len != n or out.len != n) return error.LengthMismatch;
+    if (!std.math.isFinite(t)) return error.NotFinite;
+    for (a.val) |v| if (!std.math.isFinite(v)) return error.NotFinite;
+    for (b) |v| if (!std.math.isFinite(v)) return error.NotFinite;
     @memcpy(out, b);
-    if (n == 0) return .{ .m = 0, .s = 1, .matvecs = 0 };
+    if (n == 0 or t == 0) return .{ .m = 0, .s = 1, .matvecs = 0 };
     const mu = unchecked.trace(a) / @as(f64, @floatFromInt(n));
-    const norm = @abs(t) * try shiftedNorm1(gpa, a, mu);
+    if (!std.math.isFinite(mu)) return error.NotFinite;
+
+    const term = try gpa.alloc(f64, n);
+    defer gpa.free(term);
+    const tmp = try gpa.alloc(f64, n);
+    defer gpa.free(tmp);
+
+    const norm = @abs(t) * shiftedNorm1(a, mu, term, tmp);
+    if (!std.math.isFinite(norm)) return error.NotFinite;
     if (norm == 0) {
         const e = @exp(t * mu);
         for (out) |*v| v.* *= e;
@@ -75,7 +94,7 @@ pub fn action(gpa: std.mem.Allocator, a: Csr, t: f64, b: []const f64, out: []f64
     var best_m: u32 = 0;
     var best_s: u64 = 0;
     for (theta) |th| {
-        const sf = @ceil(norm / th.t);
+        const sf = @max(@as(f64, 1.0), @ceil(norm / th.t));
         if (!(sf * @as(f64, @floatFromInt(th.m)) <= max_steps)) continue;
         const s: u64 = @intFromFloat(sf);
         if (best_m == 0 or th.m * s < best_m * best_s) {
@@ -85,13 +104,13 @@ pub fn action(gpa: std.mem.Allocator, a: Csr, t: f64, b: []const f64, out: []f64
     }
     if (best_m == 0) return error.NormTooLarge;
 
-    const term = try gpa.alloc(f64, n);
-    defer gpa.free(term);
-    const tmp = try gpa.alloc(f64, n);
-    defer gpa.free(tmp);
     @memcpy(term, b);
     const sf: f64 = @floatFromInt(best_s);
     const eta = @exp(t * mu / sf);
+    const lanes = 4;
+    const Vec = @Vector(lanes, f64);
+    const vmu: Vec = @splat(mu);
+    const veta: Vec = @splat(eta);
     var matvecs: u64 = 0;
     for (0..best_s) |_| {
         var c1 = infNorm(term);
@@ -99,23 +118,44 @@ pub fn action(gpa: std.mem.Allocator, a: Csr, t: f64, b: []const f64, out: []f64
             unchecked.mul(a, term, tmp);
             matvecs += 1;
             const coeff = t / (sf * @as(f64, @floatFromInt(j + 1)));
-            var c2: f64 = 0;
-            var out_norm: f64 = 0;
-            for (term, tmp, out) |*v, av, *f| {
-                const nv = coeff * (av - mu * v.*);
-                v.* = nv;
+            const vcoeff: Vec = @splat(coeff);
+            var vc2: Vec = @splat(0.0);
+            var vout: Vec = @splat(0.0);
+            var idx: usize = 0;
+            while (idx + lanes <= n) : (idx += lanes) {
+                const vv: Vec = term[idx..][0..lanes].*;
+                const vav: Vec = tmp[idx..][0..lanes].*;
+                const vf: Vec = out[idx..][0..lanes].*;
+                const vnv = vcoeff * (vav - vmu * vv);
+                term[idx..][0..lanes].* = vnv;
+                vc2 = @max(vc2, @abs(vnv));
+                const vnf = vf + vnv;
+                out[idx..][0..lanes].* = vnf;
+                vout = @max(vout, @abs(vnf));
+            }
+            var c2: f64 = @reduce(.Max, vc2);
+            var out_norm: f64 = @reduce(.Max, vout);
+            while (idx < n) : (idx += 1) {
+                const nv = coeff * (tmp[idx] - mu * term[idx]);
+                term[idx] = nv;
                 c2 = @max(c2, @abs(nv));
-                const nf = f.* + nv;
-                f.* = nf;
+                const nf = out[idx] + nv;
+                out[idx] = nf;
                 out_norm = @max(out_norm, @abs(nf));
             }
             if (c1 + c2 <= tol * out_norm) break;
             c1 = c2;
         }
-        for (out, term) |*f, *v| {
-            const scaled = f.* * eta;
-            f.* = scaled;
-            v.* = scaled;
+        var idx: usize = 0;
+        while (idx + lanes <= n) : (idx += lanes) {
+            const scaled: Vec = @as(Vec, out[idx..][0..lanes].*) * veta;
+            out[idx..][0..lanes].* = scaled;
+            term[idx..][0..lanes].* = scaled;
+        }
+        while (idx < n) : (idx += 1) {
+            const scaled = out[idx] * eta;
+            out[idx] = scaled;
+            term[idx] = scaled;
         }
     }
     return .{ .m = best_m, .s = best_s, .matvecs = matvecs };
@@ -172,4 +212,61 @@ test "rejects a malformed matrix and mismatched vectors" {
     try std.testing.expectError(error.InvalidCsr, action(gpa, bad, 1, &.{1}, &out));
     try std.testing.expectError(error.LengthMismatch, action(gpa, ok, 1, &.{ 1, 2 }, &out));
     try std.testing.expectError(error.LengthMismatch, action(gpa, ok, 1, &.{1}, out[0..0]));
+}
+
+test "rejects non-finite t, matrix values, rhs, and overflowing norm" {
+    const gpa = std.testing.allocator;
+    const sparse = @import("sparse.zig");
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+
+    const a = try sparse.fromEntries(gpa, 2, &.{ .{ .row = 0, .col = 1, .val = 1 }, .{ .row = 1, .col = 0, .val = 1 } }, .sum);
+    defer a.deinit(gpa);
+    var out: [2]f64 = undefined;
+    try std.testing.expectError(error.NotFinite, action(gpa, a, nan, &.{ 1, 0 }, &out));
+    try std.testing.expectError(error.NotFinite, action(gpa, a, inf, &.{ 1, 0 }, &out));
+    try std.testing.expectError(error.NotFinite, action(gpa, a, 1, &.{ nan, 0 }, &out));
+    try std.testing.expectError(error.NotFinite, action(gpa, a, 1, &.{ 0, inf }, &out));
+
+    const bad_a = try sparse.fromEntries(gpa, 2, &.{ .{ .row = 0, .col = 1, .val = nan }, .{ .row = 1, .col = 0, .val = 1 } }, .sum);
+    defer bad_a.deinit(gpa);
+    try std.testing.expectError(error.NotFinite, action(gpa, bad_a, 1, &.{ 1, 0 }, &out));
+
+    const huge = try sparse.fromEntries(gpa, 2, &.{ .{ .row = 0, .col = 1, .val = 1e308 }, .{ .row = 1, .col = 0, .val = 1e308 } }, .sum);
+    defer huge.deinit(gpa);
+    try std.testing.expectError(error.NotFinite, action(gpa, huge, 1e10, &.{ 1, 0 }, &out));
+}
+
+test "subnormal norm clamps scaling to at least one step" {
+    const gpa = std.testing.allocator;
+    const sparse = @import("sparse.zig");
+    const tiny = std.math.floatTrueMin(f64);
+    const a = try sparse.fromEntries(gpa, 2, &.{ .{ .row = 0, .col = 1, .val = tiny }, .{ .row = 1, .col = 0, .val = tiny } }, .sum);
+    defer a.deinit(gpa);
+    var out: [2]f64 = undefined;
+    const st = try action(gpa, a, 1.0, &.{ 1, 2 }, &out);
+    try std.testing.expect(st.s >= 1);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), out[0], 1e-15);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), out[1], 1e-15);
+}
+
+test "SIMD Taylor path matches scalar for n >= 4" {
+    const gpa = std.testing.allocator;
+    const sparse = @import("sparse.zig");
+    const a = try sparse.fromEntries(gpa, 6, &.{
+        .{ .row = 0, .col = 0, .val = -1 },
+        .{ .row = 1, .col = 1, .val = 0.5 },
+        .{ .row = 2, .col = 2, .val = 2 },
+        .{ .row = 3, .col = 3, .val = -0.25 },
+        .{ .row = 4, .col = 4, .val = 1.5 },
+        .{ .row = 5, .col = 5, .val = 0 },
+    }, .sum);
+    defer a.deinit(gpa);
+    const b = [_]f64{ 1, 2, 0.5, -1, 0.25, 3 };
+    var out: [6]f64 = undefined;
+    _ = try action(gpa, a, 1.2, &b, &out);
+    const diag = [_]f64{ -1, 0.5, 2, -0.25, 1.5, 0 };
+    for (diag, b, out) |d, bv, ov| {
+        try std.testing.expectApproxEqAbs(bv * @exp(1.2 * d), ov, 1e-13 * @exp(2.4));
+    }
 }

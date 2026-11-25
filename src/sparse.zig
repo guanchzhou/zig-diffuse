@@ -91,7 +91,7 @@ pub fn fromEntries(gpa: std.mem.Allocator, n: usize, list: []const Entry, merge:
         if (i > 0 and !before({}, sorted[i - 1], e)) {
             val[k - 1] = switch (merge) {
                 .sum => val[k - 1] + e.val,
-                .max => @max(val[k - 1], e.val),
+                .max => if (std.math.isNan(val[k - 1]) or std.math.isNan(e.val)) std.math.nan(f64) else @max(val[k - 1], e.val),
             };
             continue;
         }
@@ -199,6 +199,30 @@ test "fromEntries merges duplicates and multiplies" {
     const m = try fromEntries(gpa, 2, &.{ .{ .row = 0, .col = 0, .val = 2 }, .{ .row = 0, .col = 0, .val = 5 } }, .max);
     defer m.deinit(gpa);
     try std.testing.expectEqualSlices(f64, &.{5}, m.val);
+
+    const nan = std.math.nan(f64);
+    const m1 = try fromEntries(gpa, 1, &.{ .{ .row = 0, .col = 0, .val = nan }, .{ .row = 0, .col = 0, .val = 5 } }, .max);
+    defer m1.deinit(gpa);
+    try std.testing.expect(std.math.isNan(m1.val[0]));
+    const m2 = try fromEntries(gpa, 1, &.{ .{ .row = 0, .col = 0, .val = 5 }, .{ .row = 0, .col = 0, .val = nan } }, .max);
+    defer m2.deinit(gpa);
+    try std.testing.expect(std.math.isNan(m2.val[0]));
+}
+
+test "mul unrolled path matches scalar for rows with >= 4 entries" {
+    const gpa = std.testing.allocator;
+    const a = try fromEntries(gpa, 6, &.{
+        .{ .row = 0, .col = 0, .val = 1 },
+        .{ .row = 0, .col = 1, .val = 2 },
+        .{ .row = 0, .col = 2, .val = 3 },
+        .{ .row = 0, .col = 3, .val = 4 },
+        .{ .row = 0, .col = 4, .val = 5 },
+        .{ .row = 0, .col = 5, .val = 6 },
+    }, .sum);
+    defer a.deinit(gpa);
+    var y: [6]f64 = undefined;
+    try a.mul(&.{ 1, 10, 100, 1000, 10000, 100000 }, &y);
+    try std.testing.expectEqual(@as(f64, 654321), y[0]);
 }
 
 test "combine" {

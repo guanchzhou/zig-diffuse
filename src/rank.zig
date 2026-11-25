@@ -14,6 +14,7 @@ const Csr = sparse.Csr;
 
 pub fn heat(gpa: std.mem.Allocator, l: Csr, t: f64, beta: f64, s: []const f64, out: []f64) expm.Error!expm.Stats {
     if (out.len != s.len) return error.LengthMismatch;
+    if (!std.math.isFinite(beta)) return error.NotFinite;
     const diffused = try gpa.alloc(f64, s.len);
     defer gpa.free(diffused);
     const st = try expm.action(gpa, l, -t, s, diffused);
@@ -34,6 +35,7 @@ pub const ManifoldOptions = struct {
 pub fn manifold(gpa: std.mem.Allocator, s: Csr, a: f64, y: []const f64, out: []f64, opts: ManifoldOptions) !usize {
     try s.validate();
     if (!(a >= 0 and a < 1)) return error.InvalidParameter;
+    if (!(opts.tol >= 0 and std.math.isFinite(opts.tol))) return error.InvalidParameter;
     if (y.len != s.n or out.len != s.n) return error.LengthMismatch;
     const n = s.n;
     @memset(out, 0);
@@ -51,7 +53,9 @@ pub fn manifold(gpa: std.mem.Allocator, s: Csr, a: f64, y: []const f64, out: []f
     for (1..opts.max_iterations +| 1) |it| {
         unchecked.mul(s, p, ap);
         for (ap, p) |*v, pv| v.* = pv - a * v.*;
-        const alpha = rr / dot(p, ap);
+        const pap = dot(p, ap);
+        if (!(pap > 0 and std.math.isFinite(pap))) return error.NotFinite;
+        const alpha = rr / pap;
         if (!std.math.isFinite(alpha)) return error.NotFinite;
         for (out, p) |*x, pv| x.* += alpha * pv;
         for (r, ap) |*rv, v| rv.* -= alpha * v;
@@ -80,17 +84,40 @@ fn dot(x: []const f64, y: []const f64) f64 {
     return sum;
 }
 
+fn minMax(xs: []const f64) struct { lo: f64, hi: f64 } {
+    var lo = xs[0];
+    var hi = xs[0];
+    for (xs[1..]) |v| {
+        if (std.math.isNan(v)) return .{ .lo = v, .hi = v };
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    return .{ .lo = lo, .hi = hi };
+}
+
 /// out = (1 - beta) s + beta F', where F' maps F linearly onto [min s, max s]. A constant F maps
 /// to min s.
 pub fn blend(s: []const f64, f: []const f64, beta: f64, out: []f64) error{LengthMismatch}!void {
     if (f.len != s.len or out.len != s.len) return error.LengthMismatch;
     if (s.len == 0) return;
-    const s_lo = std.mem.min(f64, s);
-    const s_hi = std.mem.max(f64, s);
-    const f_lo = std.mem.min(f64, f);
-    const f_hi = std.mem.max(f64, f);
+    const sm = minMax(s);
+    const fm = minMax(f);
+    const has_nan = std.math.isNan(sm.lo) or std.math.isNan(sm.hi) or std.math.isNan(fm.lo) or std.math.isNan(fm.hi);
+    const f_span = fm.hi - fm.lo;
+    const s_span = sm.hi - sm.lo;
     for (out, s, f) |*o, x, v| {
-        const scaled = if (f_hi > f_lo) s_lo + (v - f_lo) / (f_hi - f_lo) * (s_hi - s_lo) else s_lo;
+        const scaled = if (has_nan)
+            std.math.nan(f64)
+        else if (fm.hi > fm.lo) blk: {
+            const t = if (std.math.isFinite(f_span))
+                (v - fm.lo) / f_span
+            else
+                (0.5 * v - 0.5 * fm.lo) / (0.5 * fm.hi - 0.5 * fm.lo);
+            break :blk if (std.math.isFinite(s_span))
+                sm.lo + t * s_span
+            else
+                (1.0 - t) * sm.lo + t * sm.hi;
+        } else sm.lo;
         o.* = (1 - beta) * x + beta * scaled;
     }
 }
@@ -152,4 +179,30 @@ test "manifold rejects bad parameters and stops on a non-finite step" {
     try std.testing.expectError(error.NotFinite, manifold(gpa, poisoned, 0.5, &.{ 1, 1 }, &f, .{}));
     col[0] = 2;
     try std.testing.expectError(error.InvalidCsr, manifold(gpa, poisoned, 0.5, &.{ 1, 1 }, &f, .{}));
+
+    try std.testing.expectError(error.InvalidParameter, manifold(gpa, s, 0.5, &.{ 1, 0 }, &f, .{ .tol = -1 }));
+    try std.testing.expectError(error.InvalidParameter, manifold(gpa, s, 0.5, &.{ 1, 0 }, &f, .{ .tol = std.math.nan(f64) }));
+    try std.testing.expectError(error.InvalidParameter, manifold(gpa, s, 0.5, &.{ 1, 0 }, &f, .{ .tol = std.math.inf(f64) }));
+
+    // Spectral radius > 1 / a makes I - aS indefinite (p^T A p <= 0).
+    var ind_row = [_]u32{ 0, 1, 2 };
+    var ind_col = [_]u32{ 0, 1 };
+    var ind_val = [_]f64{ 4.0, 4.0 };
+    const indefinite: Csr = .{ .n = 2, .row_ptr = &ind_row, .col = &ind_col, .val = &ind_val };
+    try std.testing.expectError(error.NotFinite, manifold(gpa, indefinite, 0.5, &.{ 1, 1 }, &f, .{}));
+}
+
+test "blend handles extreme ranges without overflow and propagates NaN" {
+    var out: [3]f64 = undefined;
+    try blend(&.{ -1e308, 0, 1e308 }, &.{ -1e308, 0, 1e308 }, 1.0, &out);
+    try std.testing.expectApproxEqAbs(@as(f64, -1e308), out[0], 1e294);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), out[1], 1e294);
+    try std.testing.expectApproxEqAbs(@as(f64, 1e308), out[2], 1e294);
+
+    const nan = std.math.nan(f64);
+    try blend(&.{ 0.0, 1.0, 2.0 }, &.{ nan, 1.0, 2.0 }, 1.0, &out);
+    for (out) |v| try std.testing.expect(std.math.isNan(v));
+
+    try blend(&.{ 0.0, nan, 2.0 }, &.{ 0.0, 1.0, 2.0 }, 1.0, &out);
+    for (out) |v| try std.testing.expect(std.math.isNan(v));
 }

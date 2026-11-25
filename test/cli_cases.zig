@@ -96,6 +96,20 @@ pub const cases = [_]Case{
         .exit = 2,
     },
     .{
+        .name = "error: manifold y length checked before edges",
+        .args = &.{"manifold"},
+        .stdin = "{\"n\":3,\"edges\":[[0,99]],\"a\":0.5,\"y\":[1]}",
+        .stderr = "y has 1 values, expected 3",
+        .exit = 1,
+    },
+    .{
+        .name = "error: ragged knn vectors",
+        .args = &.{"knn"},
+        .stdin = "{\"vectors\":[[1,0],[1]],\"k\":1}",
+        .stderr = "vector 1 has 1 values, expected 2",
+        .exit = 1,
+    },
+    .{
         .name = "help: exits 0",
         .args = &.{"--help"},
     },

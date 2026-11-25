@@ -21,19 +21,24 @@ pub const Edge = struct { from: u32, to: u32, weight: f64 = 1 };
 fn checkEdges(n: usize, edges: []const Edge) error{ NodeOutOfRange, InvalidWeight }!void {
     for (edges) |e| {
         if (e.from >= n or e.to >= n) return error.NodeOutOfRange;
-        if (!(e.weight >= 0)) return error.InvalidWeight;
+        if (!(e.weight >= 0 and std.math.isFinite(e.weight))) return error.InvalidWeight;
     }
 }
 
-/// Weights must be non-negative and not NaN.
+/// Weights must be non-negative and finite.
 pub fn symmetric(gpa: std.mem.Allocator, n: usize, edges: []const Edge) !Csr {
     try checkEdges(n, edges);
+    var off_diag: usize = 0;
+    for (edges) |e| if (e.from != e.to) {
+        off_diag += 1;
+    };
     var list: std.ArrayList(Entry) = .empty;
     defer list.deinit(gpa);
+    try list.ensureTotalCapacity(gpa, try std.math.mul(usize, 2, off_diag));
     for (edges) |e| {
         if (e.from == e.to) continue;
-        try list.append(gpa, .{ .row = e.from, .col = e.to, .val = e.weight });
-        try list.append(gpa, .{ .row = e.to, .col = e.from, .val = e.weight });
+        list.appendAssumeCapacity(.{ .row = e.from, .col = e.to, .val = e.weight });
+        list.appendAssumeCapacity(.{ .row = e.to, .col = e.from, .val = e.weight });
     }
     return sparse.fromEntries(gpa, n, list.items, .max);
 }
@@ -47,9 +52,12 @@ pub fn degrees(w: Csr, out: []f64) error{ InvalidCsr, LengthMismatch }!void {
 
 pub fn normalizedAdjacency(gpa: std.mem.Allocator, w: Csr) !Csr {
     try w.validate();
-    const d = try gpa.alloc(f64, w.n);
-    defer gpa.free(d);
-    unchecked.rowSums(w, d);
+    const inv_sqrt = try gpa.alloc(f64, w.n);
+    defer gpa.free(inv_sqrt);
+    unchecked.rowSums(w, inv_sqrt);
+    for (inv_sqrt) |*dv| {
+        dv.* = if (dv.* > 0 and std.math.isFinite(dv.*)) 1.0 / @sqrt(dv.*) else 0.0;
+    }
 
     const row_ptr = try gpa.dupe(u32, w.row_ptr);
     errdefer gpa.free(row_ptr);
@@ -58,10 +66,10 @@ pub fn normalizedAdjacency(gpa: std.mem.Allocator, w: Csr) !Csr {
     const val = try gpa.alloc(f64, w.val.len);
 
     for (0..w.n) |r| {
-        const dr = d[r];
+        const isr = inv_sqrt[r];
         for (w.row_ptr[r]..w.row_ptr[r + 1]) |k| {
-            const dd = dr * d[w.col[k]];
-            val[k] = if (dd > 0) w.val[k] / @sqrt(dd) else 0;
+            const isc = inv_sqrt[w.col[k]];
+            val[k] = if (isr > 0 and isc > 0) (w.val[k] * isr) * isc else 0.0;
         }
     }
     return .{ .n = w.n, .row_ptr = row_ptr, .col = col, .val = val };
@@ -70,9 +78,12 @@ pub fn normalizedAdjacency(gpa: std.mem.Allocator, w: Csr) !Csr {
 pub fn laplacian(gpa: std.mem.Allocator, w: Csr) !Csr {
     try w.validate();
     const n = w.n;
-    const d = try gpa.alloc(f64, n);
-    defer gpa.free(d);
-    unchecked.rowSums(w, d);
+    const inv_sqrt = try gpa.alloc(f64, n);
+    defer gpa.free(inv_sqrt);
+    unchecked.rowSums(w, inv_sqrt);
+    for (inv_sqrt) |*dv| {
+        dv.* = if (dv.* > 0 and std.math.isFinite(dv.*)) 1.0 / @sqrt(dv.*) else 0.0;
+    }
 
     const row_ptr = try gpa.alloc(u32, n + 1);
     errdefer gpa.free(row_ptr);
@@ -89,7 +100,7 @@ pub fn laplacian(gpa: std.mem.Allocator, w: Csr) !Csr {
                 break;
             }
         }
-        total_nnz += (end - start) + @intFromBool(d[r] > 0 and !has_diag);
+        total_nnz += (end - start) + @intFromBool(inv_sqrt[r] > 0 and !has_diag);
         if (total_nnz > std.math.maxInt(u32)) return error.TooManyNonzeros;
         row_ptr[r + 1] = @intCast(total_nnz);
     }
@@ -100,9 +111,9 @@ pub fn laplacian(gpa: std.mem.Allocator, w: Csr) !Csr {
 
     var out_k: usize = 0;
     for (0..n) |r| {
-        const dr = d[r];
+        const isr = inv_sqrt[r];
         const r_u32: u32 = @intCast(r);
-        var inserted_diag = !(dr > 0);
+        var inserted_diag = !(isr > 0);
         for (w.row_ptr[r]..w.row_ptr[r + 1]) |k| {
             const c = w.col[k];
             if (!inserted_diag and c > r_u32) {
@@ -111,11 +122,11 @@ pub fn laplacian(gpa: std.mem.Allocator, w: Csr) !Csr {
                 out_k += 1;
                 inserted_diag = true;
             }
-            const dd = dr * d[c];
-            const s_val = if (dd > 0) w.val[k] / @sqrt(dd) else 0;
+            const isc = inv_sqrt[c];
+            const s_val = if (isr > 0 and isc > 0) (w.val[k] * isr) * isc else 0.0;
             col[out_k] = c;
             if (c == r_u32) {
-                val[out_k] = (if (dr > 0) @as(f64, 1.0) else @as(f64, 0.0)) - s_val;
+                val[out_k] = (if (!inserted_diag) @as(f64, 1.0) else @as(f64, 0.0)) - s_val;
                 inserted_diag = true;
             } else {
                 val[out_k] = -s_val;
@@ -132,22 +143,28 @@ pub fn laplacian(gpa: std.mem.Allocator, w: Csr) !Csr {
 }
 
 /// Repeated edges i -> j keep the largest weight. Self loops are dropped. Weights must be
-/// non-negative and not NaN.
+/// non-negative and finite.
 pub fn advection(gpa: std.mem.Allocator, n: usize, edges: []const Edge) !Csr {
     try checkEdges(n, edges);
+    var off_diag: usize = 0;
+    for (edges) |e| if (e.from != e.to) {
+        off_diag += 1;
+    };
     var direct: std.ArrayList(Entry) = .empty;
     defer direct.deinit(gpa);
+    try direct.ensureTotalCapacity(gpa, off_diag);
     for (edges) |e| {
-        if (e.from != e.to) try direct.append(gpa, .{ .row = e.from, .col = e.to, .val = e.weight });
+        if (e.from != e.to) direct.appendAssumeCapacity(.{ .row = e.from, .col = e.to, .val = e.weight });
     }
     const a = try sparse.fromEntries(gpa, n, direct.items, .max);
     defer a.deinit(gpa);
     var list: std.ArrayList(Entry) = .empty;
     defer list.deinit(gpa);
+    try list.ensureTotalCapacity(gpa, try std.math.mul(usize, 2, a.val.len));
     for (0..n) |i| {
         for (a.row_ptr[i]..a.row_ptr[i + 1]) |k| {
-            try list.append(gpa, .{ .row = @intCast(i), .col = @intCast(i), .val = a.val[k] });
-            try list.append(gpa, .{ .row = a.col[k], .col = @intCast(i), .val = -a.val[k] });
+            list.appendAssumeCapacity(.{ .row = @intCast(i), .col = @intCast(i), .val = a.val[k] });
+            list.appendAssumeCapacity(.{ .row = a.col[k], .col = @intCast(i), .val = -a.val[k] });
         }
     }
     return sparse.fromEntries(gpa, n, list.items, .sum);
@@ -208,14 +225,20 @@ pub fn knn(gpa: std.mem.Allocator, vectors: []const f64, d: usize, k: usize) ![]
     if (n == 0 or k == 0) return gpa.alloc(Edge, 0);
     const norms = try gpa.alloc(f64, n);
     defer gpa.free(norms);
+    var non_zero: usize = 0;
     for (0..n) |i| {
         const row = vectors[i * d ..][0..d];
         norms[i] = @sqrt(vecDot(row, row));
+        if (norms[i] > 0) non_zero += 1;
     }
-    const heap = try gpa.alloc(Cand, @min(k, n));
+    const max_k = @min(k, n -| 1);
+    const heap = try gpa.alloc(Cand, max_k);
     defer gpa.free(heap);
     var out: std.ArrayList(Edge) = .empty;
     errdefer out.deinit(gpa);
+    if (std.math.mul(usize, non_zero, @min(max_k, non_zero -| 1))) |cap| {
+        try out.ensureTotalCapacity(gpa, cap);
+    } else |_| {}
     for (0..n) |i| {
         if (norms[i] == 0) continue;
         const row_i = vectors[i * d ..][0..d];
@@ -277,13 +300,48 @@ test "knn keeps the k most similar, ties to the lower index" {
 test "edge lists with an out-of-range node or a bad weight are rejected" {
     const gpa = std.testing.allocator;
     const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
     try std.testing.expectError(error.NodeOutOfRange, symmetric(gpa, 2, &.{.{ .from = 0, .to = 2 }}));
     try std.testing.expectError(error.NodeOutOfRange, symmetric(gpa, 2, &.{.{ .from = 2, .to = 2 }}));
     try std.testing.expectError(error.InvalidWeight, symmetric(gpa, 2, &.{.{ .from = 0, .to = 1, .weight = -1 }}));
     try std.testing.expectError(error.InvalidWeight, symmetric(gpa, 2, &.{.{ .from = 0, .to = 1, .weight = nan }}));
+    try std.testing.expectError(error.InvalidWeight, symmetric(gpa, 2, &.{.{ .from = 0, .to = 1, .weight = inf }}));
     try std.testing.expectError(error.NodeOutOfRange, advection(gpa, 2, &.{.{ .from = 3, .to = 0 }}));
     try std.testing.expectError(error.InvalidWeight, advection(gpa, 2, &.{.{ .from = 0, .to = 1, .weight = nan }}));
+    try std.testing.expectError(error.InvalidWeight, advection(gpa, 2, &.{.{ .from = 0, .to = 1, .weight = inf }}));
     try std.testing.expectError(error.InvalidWeight, advection(gpa, 2, &.{.{ .from = 1, .to = 1, .weight = -0.5 }}));
+}
+
+test "normalizedAdjacency and laplacian handle extreme weight scales without overflow or underflow" {
+    const gpa = std.testing.allocator;
+    for ([_]f64{ 1e155, 1e-155 }) |scale| {
+        const w = try symmetric(gpa, 2, &.{.{ .from = 0, .to = 1, .weight = scale }});
+        defer w.deinit(gpa);
+        const s = try normalizedAdjacency(gpa, w);
+        defer s.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), s.val.len);
+        for (s.val) |v| try std.testing.expectApproxEqAbs(@as(f64, 1.0), v, 1e-12);
+
+        const l = try laplacian(gpa, w);
+        defer l.deinit(gpa);
+        var y: [2]f64 = undefined;
+        try l.mul(&.{ 1, 1 }, &y);
+        for (y) |v| try std.testing.expectApproxEqAbs(@as(f64, 0.0), v, 1e-12);
+    }
+}
+
+test "laplacian adds identity diagonal only once when input CSR has duplicate diagonal entries" {
+    const gpa = std.testing.allocator;
+    var row_ptr = [_]u32{ 0, 2 };
+    var col = [_]u32{ 0, 0 };
+    var val = [_]f64{ 1, 1 };
+    const w: Csr = .{ .n = 1, .row_ptr = &row_ptr, .col = &col, .val = &val };
+    const l = try laplacian(gpa, w);
+    defer l.deinit(gpa);
+    var y: [1]f64 = undefined;
+    try l.mul(&.{1}, &y);
+    // D = 2, S = (1 + 1)/2 = 1, so L = I - S = 0.
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), y[0], 1e-15);
 }
 
 test "operators reject a malformed matrix and a short degree slice" {

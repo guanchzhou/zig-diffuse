@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3 - 2026-11-25
+
+- Reject non-finite inputs in `expm.action` so `@max` cannot mask `NaN`, and clamp the scaling factor `sf >= 1` for subnormal norms.
+- Reject `+inf` edge weights, avoid adding the identity twice on duplicate diagonals in `graph.laplacian`, and precompute per-node `inv_sqrt` to prevent extreme-weight overflow/underflow and O(nnz) square roots.
+- Validate `opts.tol` and `pap > 0` in `rank.manifold`, guard extreme-range overflow in `rank.blend`, and propagate `NaN` in `sparse.fromEntries(.max)`.
+- Harden the CLI against ragged-array OOM, out-of-range `u32` indices in `manifold`, and non-finite JSON inputs.
+- Unroll SpMV with 4 accumulators, reuse `expm` scratch buffers across steps, and vectorise the Taylor and scaling loops with SIMD.
+
 ## 0.1.2 - 2026-10-25
 
 - Added `sparse.Csr.validate`, which checks a matrix's structure in $O(n + \text{nnz})$. `Csr.mul`, `Csr.trace`, `Csr.entries`, `sparse.combine`, `graph.degrees`, `graph.normalizedAdjacency`, `graph.laplacian`, `expm.action`, `rank.heat` and `rank.manifold` call it once and return `error.InvalidCsr` for a malformed caller-built `Csr`; `expm.action` and `rank.manifold` validate once, not on every product. A standalone `Csr.mul` now costs about twice as much as before.
